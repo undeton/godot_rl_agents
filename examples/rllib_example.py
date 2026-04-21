@@ -39,7 +39,11 @@ if __name__ == "__main__":
     env_wrapper = None
 
     def env_creator(env_config):
-        index = env_config.worker_index * exp["config"]["num_envs_per_worker"] + env_config.vector_index
+        n_per = exp["config"].get(
+            "num_envs_per_env_runner",
+            exp["config"].get("num_envs_per_worker", 1),
+        )
+        index = env_config.worker_index * n_per + env_config.vector_index
         port = index + GodotEnv.DEFAULT_PORT
         seed = index
         if is_multiagent:
@@ -59,9 +63,13 @@ if __name__ == "__main__":
         policy_names = tmp_env.agent_policy_names
         print("Policy names for each Agent (AIController) set in the Godot Environment", policy_names)
     else:  # Make temp env to get info needed for setting num_workers training config
-        print("Starting a temporary env to get the number of envs and auto-set the num_envs_per_worker config value")
+        print(
+            "Starting a temporary env to read in-game agent count from Godot "
+            "(RLlib uses num_envs_per_env_runner=1; one TCP env batches all agents)."
+        )
         tmp_env = GodotEnv(env_path=exp["config"]["env_config"]["env_path"], show_window=False)
         num_envs = tmp_env.num_envs
+        print(f"Godot reports {num_envs} training agents (batched inside one RayVectorGodotEnv).")
 
     tmp_env.close()
 
@@ -76,7 +84,8 @@ if __name__ == "__main__":
             "policy_mapping_fn": policy_mapping_fn,
         }
     else:
-        exp["config"]["num_envs_per_worker"] = num_envs
+        # One Godot process = one RLlib env; do not set this to handshake n_agents.
+        exp["config"]["num_envs_per_env_runner"] = 1
 
     tuner = None
     if not args.restore:
