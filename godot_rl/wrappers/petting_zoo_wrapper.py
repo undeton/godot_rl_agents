@@ -97,13 +97,13 @@ class GDRLPettingZooEnv(ParallelEnv):
         """
         # Not implemented
 
-    def close(self):
+    def close(self, quit_remote: bool = True):
         """
         Close should release any graphical displays, subprocesses, network connections
         or any other environment data which should not be kept around after the
         user is no longer using the environment.
         """
-        self.godot_env.close()
+        self.godot_env.close(quit_remote=quit_remote)
 
     def reset(self, seed=None, options=None):
         """

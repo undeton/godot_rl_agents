@@ -165,9 +165,13 @@ class GodotEnv:
                     v = action[j][agent_idx]
 
                 if isinstance(v, np.ndarray):
-                    env_action[k] = v.tolist()
+                    # 0-dim .tolist() is a Python scalar; Godot expects JSON arrays for [0] / .size().
+                    env_action[k] = np.atleast_1d(v).tolist()
+                elif isinstance(v, (list, tuple)):
+                    env_action[k] = list(v)
                 else:
-                    env_action[k] = int(v)  # cannot serialize int32
+                    # Discrete scalars (and int-like numpy types): wrap so JSON is an array.
+                    env_action[k] = [int(v)]
 
             result.append(env_action)
         return result
@@ -267,13 +271,25 @@ class GodotEnv:
 
         return response["returns"]
 
-    def close(self):
-        message = {
-            "type": "close",
-        }
-        self._send_as_json(message)
-        print("close message sent")
-        time.sleep(1.0)
+    def close(self, quit_remote: bool = True):
+        """Close the TCP link to Godot.
+
+        ``quit_remote=True`` (default) sends ``{"type": "close"}`` so the game exits
+        (exported binary or end of training).
+
+        ``quit_remote=False`` only drops the socket (no JSON). With the editor addon
+        reconnect path, Godot stays in PLAY and can attach again when the next Python
+        server binds the same port (RLlib probe → ``ray.init`` → env worker).
+        """
+        if quit_remote:
+            message = {
+                "type": "close",
+            }
+            self._send_as_json(message)
+            print("close message sent")
+            time.sleep(1.0)
+        else:
+            print("TCP detach (no close message); editor may reconnect to RL server")
         self.connection.close()
         try:
             atexit.unregister(self._close)

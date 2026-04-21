@@ -56,6 +56,10 @@ if __name__ == "__main__":
     policy_names = None
     num_envs = None
     tmp_env = None
+    _cfg_block = exp.get("config", {})
+    _env_cfg = _cfg_block.get("env_config") if isinstance(_cfg_block.get("env_config"), dict) else {}
+    _p = _env_cfg.get("env_path")
+    _editor_probe_detach = _p in (None, "", "debug")
 
     if is_multiagent:  # Make temp env to get info needed for multi-agent training config
         print("Starting a temporary multi-agent env to get the policy names")
@@ -71,7 +75,7 @@ if __name__ == "__main__":
         num_envs = tmp_env.num_envs
         print(f"Godot reports {num_envs} training agents (batched inside one RayVectorGodotEnv).")
 
-    tmp_env.close()
+    tmp_env.close(quit_remote=not _editor_probe_detach)
 
     def policy_mapping_fn(agent_id: int, episode, worker, **kwargs) -> str:
         return policy_names[agent_id]

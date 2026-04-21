@@ -65,6 +65,11 @@ class RayVectorGodotEnv(VectorEnv, gym.Env):
     therefore use ``num_envs_per_env_runner=1``; vectorization over agents is the leading
     batch dimension in :attr:`observation_space` / :attr:`action_space` (via
     :func:`~gymnasium.vector.utils.batch_space`).
+
+    RLlib's :class:`~ray.rllib.env.vector_env.VectorEnvWrapper` calls :meth:`vector_reset`
+    / :meth:`vector_step` and treats **each list item as one sub-environment**, not as
+    one Godot agent. We therefore use ``VectorEnv(..., num_envs=1)`` and stack all Godot
+    agents into a single batched observation per sub-env slot (see ``_stack_obs_list``).
     """
 
     metadata = {"render_modes": []}
@@ -87,14 +92,25 @@ class RayVectorGodotEnv(VectorEnv, gym.Env):
             speedup=config["speedup"],
             **extra_arguments,
         )
-        n = self._env.num_envs
+        self._n_agents = self._env.num_envs
         base_obs_space = self._env.observation_space
         base_act_space = self._env.action_space
-        VectorEnv.__init__(self, base_obs_space, base_act_space, n)
+        VectorEnv.__init__(self, base_obs_space, base_act_space, 1)
         gym.Env.__init__(self)
-        self.observation_space = batch_space(base_obs_space, n)
-        self.action_space = batch_space(base_act_space, n)
+        self.observation_space = batch_space(base_obs_space, self._n_agents)
+        self.action_space = batch_space(base_act_space, self._n_agents)
         self.obs = None
+
+    def _actions_for_godot(self, actions: Any) -> np.ndarray:
+        """Normalize actions from :meth:`gym.Env.step` vs :class:`VectorEnvWrapper`.
+
+        ``gym.Env.step`` passes a per-agent ``object`` array of shape ``(n_agents,)``.
+        RLlib's ``VectorEnvWrapper.send_actions`` passes ``[batched_action]`` (one
+        entry per VectorEnv sub-environment). Godot always expects the former.
+        """
+        if isinstance(actions, (list, tuple)) and len(actions) == 1:
+            return self._batched_action_to_object_array(actions[0])
+        return np.asarray(actions, dtype=np.dtype(object))
 
     def vector_reset(
         self, *, seeds: Optional[List[int]] = None, options: Optional[List[dict]] = None
@@ -102,15 +118,30 @@ class RayVectorGodotEnv(VectorEnv, gym.Env):
         seed = None
         if seeds is not None and len(seeds) > 0 and seeds[0] is not None:
             seed = seeds[0]
-        self.obs, info = self._env.reset(seed=seed)
-        return self.obs, info
+        raw_obs, info = self._env.reset(seed=seed)
+        stacked = _stack_obs_list(raw_obs)
+        self.obs = [stacked]
+        if isinstance(info, list):
+            return self.obs, [_merge_infos(info)]
+        return self.obs, [info]
 
     def vector_step(
         self, actions: List[EnvActionType]
-    ) -> Tuple[List[EnvObsType], List[float], List[bool], List[EnvInfoDict]]:
-        actions = np.array(actions, dtype=np.dtype(object))
-        self.obs, reward, term, trunc, info = self._env.step(actions, order_ij=True)
-        return self.obs, reward, term, trunc, info
+    ) -> Tuple[List[EnvObsType], List[float], List[bool], List[bool], List[EnvInfoDict]]:
+        actions_arr = self._actions_for_godot(actions)
+        raw_obs, reward, term, trunc, info = self._env.step(
+            actions_arr, order_ij=True
+        )
+        stacked = _stack_obs_list(raw_obs)
+        self.obs = [stacked]
+        merged_info = _merge_infos(info) if isinstance(info, list) else info
+        return (
+            [stacked],
+            [float(np.sum(reward, dtype=np.float64))],
+            [bool(any(term))],
+            [bool(any(trunc))],
+            [merged_info],
+        )
 
     def get_unwrapped(self):
         return [self._env]
@@ -134,12 +165,13 @@ class RayVectorGodotEnv(VectorEnv, gym.Env):
         seeds = [seed] * self.num_envs if seed is not None else None
         opts = [options] * self.num_envs if options is not None else None
         obs_list, infos = self.vector_reset(seeds=seeds, options=opts)
-        return _stack_obs_list(obs_list), _merge_infos(infos)
+        assert len(obs_list) == 1
+        return obs_list[0], infos[0] if infos else {}
 
     def _batched_action_to_object_array(self, action: Any) -> np.ndarray:
         """Turn a batched gymnasium action into the object array GodotEnv expects."""
         base = self._env.action_space
-        n = self.num_envs
+        n = self._n_agents
         if isinstance(base, gym.spaces.Tuple):
             if not isinstance(action, tuple):
                 raise TypeError(
@@ -167,12 +199,13 @@ class RayVectorGodotEnv(VectorEnv, gym.Env):
     def step(self, action: Any) -> Tuple[Any, Any, Any, Any, dict]:
         actions = self._batched_action_to_object_array(action)
         obs, rew, term, trunc, infos = self.vector_step(actions)
+        assert len(obs) == 1
         return (
-            _stack_obs_list(obs),
-            np.asarray(rew, dtype=np.float32),
-            np.asarray(term, dtype=np.bool_),
-            np.asarray(trunc, dtype=np.bool_),
-            _merge_infos(infos),
+            obs[0],
+            np.float32(rew[0]),
+            np.bool_(term[0]),
+            np.bool_(trunc[0]),
+            infos[0] if infos else {},
         )
 
     def close(self):
